@@ -2,16 +2,18 @@ import io
 import os
 import re
 import time
+import uuid
 import urllib.parse
 import threading
 import traceback
 from datetime import datetime
 import requests
+import boto3
+from botocore.config import Config
 from pypdf import PdfReader, PdfWriter
 from fpdf import FPDF
 import flet as ft
 
-# Session persistente
 SESSION = requests.Session()
 
 from urllib3.exceptions import InsecureRequestWarning
@@ -26,12 +28,55 @@ HEADERS = {
     "Accept-Language": "es-ES,es;q=0.9"
 }
 
+# --- CONFIGURACIÓN CLOUDFLARE R2 ---
+R2_ENDPOINT_URL = os.environ.get("R2_ENDPOINT_URL", "").strip()
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+R2_BUCKET_NAME = os.environ.get("R2_BUCKET_NAME", "").strip()
+R2_PUBLIC_URL = os.environ.get("R2_PUBLIC_URL", "").strip().rstrip("/")
+
+R2_HABILITADO = all([R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME])
+
+_s3_client = None
+if R2_HABILITADO:
+    _s3_client = boto3.client(
+        "s3",
+        endpoint_url=R2_ENDPOINT_URL,
+        aws_access_key_id=R2_ACCESS_KEY_ID,
+        aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+        config=Config(signature_version="s3v4"),
+        region_name="auto"
+    )
+
+
+def publicar_pdf_en_nube(pdf_bytes: bytes, nombre_archivo: str, carpeta_sesion: str) -> str:
+    clave_objeto = f"boletin_cdmx/{carpeta_sesion}/{nombre_archivo}"
+
+    if R2_HABILITADO and _s3_client is not None:
+        _s3_client.put_object(
+            Bucket=R2_BUCKET_NAME,
+            Key=clave_objeto,
+            Body=pdf_bytes,
+            ContentType="application/pdf",
+            ContentDisposition=f'inline; filename="{nombre_archivo}"'
+        )
+        if R2_PUBLIC_URL:
+            return f"{R2_PUBLIC_URL}/{clave_objeto}"
+        return _s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": R2_BUCKET_NAME, "Key": clave_objeto},
+            ExpiresIn=86400
+        )
+
+    dir_local = os.path.join("assets", "descargas", carpeta_sesion)
+    os.makedirs(dir_local, exist_ok=True)
+    ruta_local = os.path.join(dir_local, nombre_archivo)
+    with open(ruta_local, "wb") as f:
+        f.write(pdf_bytes)
+    return f"/descargas/{carpeta_sesion}/{nombre_archivo}"
+
 
 def _limpiar_texto_fpdf(texto: str, max_palabra: int = 85) -> str:
-    """
-    Convierte a latin-1 seguro y divide cadenas continuas sin espacios (ej. _____)
-    para evitar errores de espacio horizontal en fpdf2.
-    """
     limpio = texto.encode("latin-1", "replace").decode("latin-1")
     lineas_procesadas = []
     for linea in limpio.splitlines():
@@ -45,32 +90,27 @@ def _limpiar_texto_fpdf(texto: str, max_palabra: int = 85) -> str:
     return "\n".join(lineas_procesadas)
 
 
-def guardar_pagina_coincidencia(pdf_bytes, num_pagina, fecha_publicacion, identificador_archivo):
+def guardar_pagina_coincidencia(pdf_bytes: bytes, num_pagina: int, fecha_publicacion: str, identificador_archivo: str, carpeta_sesion: str) -> str:
     reader = PdfReader(io.BytesIO(pdf_bytes))
     writer = PdfWriter()
     writer.add_page(reader.pages[num_pagina - 1])
 
-    # Limpiamos caracteres no válidos para nombres de archivo en Windows/Linux
+    buffer_pagina = io.BytesIO()
+    writer.write(buffer_pagina)
+    pagina_bytes = buffer_pagina.getvalue()
+
     id_limpio = re.sub(r'[\\/*?:"<>|\s]+', '_', identificador_archivo).strip('_')
     fecha_limpia = fecha_publicacion.replace(".", "").replace(" ", "_")
     nombre_archivo = f"Coincidencia_{id_limpio}_Pag_{num_pagina}_{fecha_limpia}.pdf"
 
-    ruta_absoluta = os.path.abspath(nombre_archivo)
-    with open(ruta_absoluta, "wb") as archivo_salida:
-        writer.write(archivo_salida)
-
-    return ruta_absoluta
+    return publicar_pdf_en_nube(pagina_bytes, nombre_archivo, carpeta_sesion)
 
 
-def exportar_resultados_pdf(criterios: list, parametros_filtro: str, resultados_boletines: list, ruta_destino: str):
-    """
-    Genera un reporte PDF con los criterios de búsqueda y los hallazgos por boletín usando fpdf2.
-    """
+def generar_reporte_pdf_bytes(criterios: list, parametros_filtro: str, resultados_boletines: list) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
-    # Encabezado del reporte
     pdf.set_font("Helvetica", "B", 15)
     pdf.set_text_color(13, 71, 161)
     pdf.cell(0, 10, "Reporte de Búsqueda - Boletín Judicial CDMX", new_x="LMARGIN", new_y="NEXT", align="C")
@@ -82,7 +122,6 @@ def exportar_resultados_pdf(criterios: list, parametros_filtro: str, resultados_
     pdf.cell(0, 6, meta_texto, new_x="LMARGIN", new_y="NEXT", align="C")
     pdf.ln(6)
 
-    # --- SECCIÓN 1: CRITERIOS DE BÚSQUEDA ---
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(0, 0, 0)
     pdf.cell(0, 8, "1. Criterios de Búsqueda Evaluados", new_x="LMARGIN", new_y="NEXT")
@@ -103,7 +142,6 @@ def exportar_resultados_pdf(criterios: list, parametros_filtro: str, resultados_
 
     pdf.ln(8)
 
-    # --- SECCIÓN 2: RESULTADOS POR BOLETÍN ---
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 8, "2. Resultados Obtenidos por Boletín", new_x="LMARGIN", new_y="NEXT")
 
@@ -147,8 +185,7 @@ def exportar_resultados_pdf(criterios: list, parametros_filtro: str, resultados_
 
         pdf.ln(2)
 
-    pdf.output(ruta_destino)
-    return os.path.abspath(ruta_destino)
+    return bytes(pdf.output())
 
 
 def peticion_con_reintentos(metodo, url, max_intentos=4, **kwargs):
@@ -257,14 +294,7 @@ def obtener_registros_por_rango(fecha_ini: str, fecha_fin: str, traer_todos: boo
     return registros
 
 
-def procesar_pdf_multiples_criterios(url_pdf: str, criterios_busqueda: list, fecha_publicacion: str = ""):
-    """
-    Descarga el PDF UNA sola vez y busca todos los criterios configurados en la rejilla.
-    Soporta:
-      - Solo Expediente
-      - Solo Nombre/Apellido
-      - Expediente Y Nombre/Apellido simultáneamente
-    """
+def procesar_pdf_multiples_criterios(url_pdf: str, criterios_busqueda: list, fecha_publicacion: str, carpeta_sesion: str):
     response = peticion_con_reintentos('get', url_pdf, headers=HEADERS, verify=False, timeout=45)
     response.raise_for_status()
     pdf_bytes = response.content
@@ -275,7 +305,6 @@ def procesar_pdf_multiples_criterios(url_pdf: str, criterios_busqueda: list, fec
     numero_boletin = None
     patron_num_boletin = re.compile(r"BOLET[IÍ]N\s+JUDICIAL\s+No\.?\s*(\d+)", re.IGNORECASE)
 
-    # Precompilar expresiones regulares por cada criterio de la rejilla
     criterios_compilados = []
     for crit in criterios_busqueda:
         exp = crit["expediente"].strip()
@@ -292,7 +321,6 @@ def procesar_pdf_multiples_criterios(url_pdf: str, criterios_busqueda: list, fec
         if not texto:
             continue
 
-        # Obtener el número de boletín desde el encabezado (ej. BOLETIN JUDICIAL No. 145)
         if numero_boletin is None:
             match_bol = patron_num_boletin.search(texto)
             if match_bol:
@@ -310,40 +338,48 @@ def procesar_pdf_multiples_criterios(url_pdf: str, criterios_busqueda: list, fec
                 coincide = False
 
                 if pat_exp and pat_nom:
-                    # Si ambos existen: el expediente debe estar en la línea actual y el nombre en el bloque contextual
                     if pat_exp.search(linea) and pat_nom.search(bloque_texto):
                         coincide = True
                 elif pat_exp:
-                    # Solo expediente
                     if pat_exp.search(linea):
                         coincide = True
                 elif pat_nom:
-                    # Solo nombre
                     if pat_nom.search(linea):
                         coincide = True
 
                 if coincide:
-                    ruta_pdf = guardar_pagina_coincidencia(
-                        pdf_bytes, num_pag, fecha_publicacion, crit["etiqueta"]
+                    url_pagina = guardar_pagina_coincidencia(
+                        pdf_bytes, num_pag, fecha_publicacion, crit["etiqueta"], carpeta_sesion
                     )
                     resultados.append({
                         "criterio": crit["etiqueta"],
                         "pagina": num_pag,
                         "texto_encontrado": bloque_texto,
-                        "ruta_pdf": ruta_pdf
+                        "url_pdf": url_pagina
                     })
 
     return paginas, resultados, (numero_boletin or "S/N")
 
 
-# --- INTERFAZ GRÁFICA CON FLET ---
 def main(page: ft.Page):
     page.title = "Buscador de Expedientes - Boletín Judicial CDMX"
-    page.window.width = 960
-    page.window.height = 900
     page.padding = 15
-    page.scroll = None
-    
+    page.scroll = ft.ScrollMode.AUTO
+
+    carpeta_sesion = getattr(page, "session_id", None) or uuid.uuid4().hex[:12]
+
+    txt_notificacion = ft.Text("", color=ft.Colors.WHITE, weight=ft.FontWeight.W_500, size=13)
+    banner_notificacion = ft.Container(
+        content=ft.Row([
+            ft.Icon(ft.Icons.INFO_OUTLINE, color=ft.Colors.WHITE, size=18),
+            txt_notificacion
+        ], alignment=ft.MainAxisAlignment.CENTER, spacing=8),
+        padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+        border_radius=8,
+        bgcolor=ft.Colors.GREEN_800,
+        visible=False
+    )
+
     def mostrar_mensaje(texto, bgcolor=None):
         if isinstance(texto, ft.SnackBar):
             bgcolor = bgcolor or texto.bgcolor
@@ -355,68 +391,50 @@ def main(page: ft.Page):
         page.update()
 
         def ocultar():
-            time.sleep(4)
+            time.sleep(5)
             banner_notificacion.visible = False
             page.run_thread(page.update)
 
         threading.Thread(target=ocultar, daemon=True).start()
 
-    # Lista en memoria que respalda la rejilla de criterios
     criterios_lista = []
-
-    # Almacena los datos de la última búsqueda finalizada para exportar a PDF
     ultimo_reporte = {
         "criterios": [],
         "parametros": "",
         "boletines": []
     }
 
-    # Servicio FilePicker (Flet 1.0+: NO va en page.overlay)
-    save_pdf_dialog = ft.FilePicker()
-    page.services.append(save_pdf_dialog)
-
     def solicitar_exportar_pdf(e):
-        import tkinter as tk
-        from tkinter import filedialog
-
-        fecha_tag = datetime.now().strftime("%Y%m%d_%H%M")
-
-        # Abrir el explorador nativo de Windows en primer plano
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        ruta_seleccionada = filedialog.asksaveasfilename(
-            parent=root,
-            title="Guardar Reporte de Búsqueda en PDF",
-            defaultextension=".pdf",
-            initialfile=f"Reporte_Boletin_CDMX_{fecha_tag}.pdf",
-            filetypes=[("Documentos PDF", "*.pdf"), ("Todos los archivos", "*.*")]
-        )
-        root.destroy()
-
-        if not ruta_seleccionada:
+        if not ultimo_reporte["boletines"]:
             return
-
-        ruta = ruta_seleccionada if ruta_seleccionada.lower().endswith(".pdf") else f"{ruta_seleccionada}.pdf"
         try:
-            ruta_final = exportar_resultados_pdf(
+            lbl_estado.value = "Generando y subiendo reporte PDF..."
+            page.update()
+
+            fecha_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nombre_reporte = f"Reporte_Boletin_CDMX_{fecha_tag}.pdf"
+            pdf_bytes = generar_reporte_pdf_bytes(
                 ultimo_reporte["criterios"],
                 ultimo_reporte["parametros"],
-                ultimo_reporte["boletines"],
-                ruta
+                ultimo_reporte["boletines"]
             )
+            url_descarga = publicar_pdf_en_nube(pdf_bytes, nombre_reporte, carpeta_sesion)
+
+            lbl_estado.value = "¡Reporte PDF listo!"
+            btn_descargar_reporte.url = url_descarga
+            btn_descargar_reporte.visible = True
             mostrar_mensaje(
-                f"PDF exportado correctamente en: {ruta_final}",
+                "Reporte PDF generado. Haz clic en 'Descargar Reporte PDF' para abrirlo o guardarlo.",
                 bgcolor=ft.Colors.GREEN_800
             )
+            page.launch_url(url_descarga)
         except Exception as ex:
             traceback.print_exc()
             mostrar_mensaje(
-                f"Error al exportar PDF: {ex}",
+                f"Error al generar reporte PDF: {ex}",
                 bgcolor=ft.Colors.RED_700
-     )
+            )
 
-    # Controles de captura rápida hacia la rejilla
     txt_expediente = ft.TextField(
         label="Expediente (Opcional si hay nombre)",
         hint_text="Ej: 2170/2024",
@@ -472,17 +490,14 @@ def main(page: ft.Page):
 
         if not exp and not nom:
             mostrar_mensaje(
-                ft.SnackBar(
-                    ft.Text("Captura al menos un Expediente, un Nombre o ambos para agregar a la rejilla."),
-                    bgcolor=ft.Colors.ORANGE_800
-                )
+                "Captura al menos un Expediente, un Nombre o ambos para agregar a la rejilla.",
+                bgcolor=ft.Colors.ORANGE_800
             )
             return
 
-        # Evitar duplicados exactos
         for item in criterios_lista:
             if item["expediente"].lower() == exp.lower() and item["nombre"].lower() == nom.lower():
-                mostrar_mensaje(ft.SnackBar(ft.Text("Este registro ya se encuentra en la rejilla.")))
+                mostrar_mensaje("Este registro ya se encuentra en la rejilla.")
                 return
 
         criterios_lista.append({"expediente": exp, "nombre": nom})
@@ -496,7 +511,6 @@ def main(page: ft.Page):
             criterios_lista.pop(indice)
             refrescar_tabla()
 
-    # Permitir agregar presionando Enter en cualquiera de los dos campos
     txt_expediente.on_submit = agregar_criterio
     txt_nombre.on_submit = agregar_criterio
 
@@ -510,7 +524,7 @@ def main(page: ft.Page):
     )
     contenedor_rejilla = ft.Container(
         content=ft.Column([tabla_criterios], scroll=ft.ScrollMode.AUTO),
-        height=240,
+        height=220,
         width=780,
         bgcolor=ft.Colors.GREY_200,
         border=ft.Border.all(1, ft.Colors.GREY_400),
@@ -518,7 +532,6 @@ def main(page: ft.Page):
         padding=5
     )
 
-    # Filtros de fecha y límite
     chk_fechas = ft.Checkbox(label="Filtrar por rango de fechas", value=False)
     txt_limite = ft.TextField(
         label="Boletines a consultar",
@@ -575,26 +588,13 @@ def main(page: ft.Page):
 
     chk_fechas.on_change = toggle_fechas
 
-    # Indicadores de Progreso y Estado
     pb_progreso = ft.ProgressBar(width=800, visible=False, value=0)
     lbl_estado = ft.Text("", italic=True, color=ft.Colors.BLUE_700, weight=ft.FontWeight.W_500, size=13)
-    txt_notificacion = ft.Text("", color=ft.Colors.WHITE, weight=ft.FontWeight.W_500, size=13)
-    banner_notificacion = ft.Container(
-        content=ft.Row([
-            ft.Icon(ft.Icons.INFO_OUTLINE, color=ft.Colors.WHITE, size=18),
-            txt_notificacion
-        ], alignment=ft.MainAxisAlignment.CENTER, spacing=8),
-        padding=ft.Padding.symmetric(horizontal=16, vertical=10),
-        border_radius=8,
-        bgcolor=ft.Colors.GREEN_800,
-        visible=False
-    )
 
-    # Contenedor de resultados
-    lista_resultados_columna = ft.Column(scroll=ft.ScrollMode.AUTO, expand=True)
+    lista_resultados_columna = ft.Column(scroll=ft.ScrollMode.AUTO)
     resultados_container = ft.Container(
         content=lista_resultados_columna,
-        expand=True,
+        min_height=300,
         padding=15,
         bgcolor=ft.Colors.SURFACE,
         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -618,7 +618,6 @@ def main(page: ft.Page):
             btn_cal_ini.disabled = bloquear
             btn_cal_fin.disabled = bloquear
 
-        # Deshabilitar botones de eliminar de la rejilla mientras busca
         for row in tabla_criterios.rows:
             row.cells[3].content.disabled = bloquear
 
@@ -632,6 +631,7 @@ def main(page: ft.Page):
         ultimo_reporte["parametros"] = ""
         ultimo_reporte["boletines"] = []
         btn_exportar_pdf.visible = False
+        btn_descargar_reporte.visible = False
         banner_notificacion.visible = False
 
         chk_fechas.value = False
@@ -687,7 +687,7 @@ def main(page: ft.Page):
                 actualizar_ui(progreso_step)
 
                 paginas, hallazgos, num_boletin = procesar_pdf_multiples_criterios(
-                    reg["url_pdf"], criterios_a_buscar, reg["fecha"]
+                    reg["url_pdf"], criterios_a_buscar, reg["fecha"], carpeta_sesion
                 )
 
                 resultados_acumulados.append({
@@ -703,8 +703,6 @@ def main(page: ft.Page):
                 if hallazgos:
                     coincidencias_controls = []
                     for h_idx, item in enumerate(hallazgos, start=1):
-                        ruta_url = f"file:///{item['ruta_pdf'].replace(os.sep, '/')}"
-
                         coincidencias_controls.append(
                             ft.Container(
                                 content=ft.Column([
@@ -715,8 +713,8 @@ def main(page: ft.Page):
                                             color=ft.Colors.GREEN_700
                                         ),
                                         ft.TextButton(
-                                            content=ft.Text("📄 Mostrar esta página"),
-                                            url=ruta_url
+                                            content=ft.Text("📄 Abrir esta página (PDF)"),
+                                            url=item["url_pdf"]
                                         )
                                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                                     ft.Text(item["texto_encontrado"], font_family="Consolas", size=12)
@@ -735,7 +733,6 @@ def main(page: ft.Page):
                                 controls=c_ctrls
                             )
                         )
-                        lista_resultados_columna.update()
                         page.update()
 
                     actualizar_ui(agregar_resultado_exito)
@@ -747,7 +744,6 @@ def main(page: ft.Page):
                                 subtitle=ft.Text("     Ninguno de los registros se encuentran en este boletín.", italic=True)
                             )
                         )
-                        lista_resultados_columna.update()
                         page.update()
 
                     actualizar_ui(agregar_resultado_vacio)
@@ -779,20 +775,18 @@ def main(page: ft.Page):
             actualizar_ui(desbloquear)
 
     def ejecutar_busqueda(e):
-        # Si el usuario escribió algo en las cajas pero olvidó darle clic a "Agregar", lo agregamos automáticamente
         if txt_expediente.value.strip() or txt_nombre.value.strip():
             agregar_criterio()
 
         if not criterios_lista:
             mostrar_mensaje(
-                ft.SnackBar(
-                    ft.Text("Agrega al menos un expediente o nombre a la rejilla antes de buscar."),
-                    bgcolor=ft.Colors.RED_700
-                )
+                "Agrega al menos un expediente o nombre a la rejilla antes de buscar.",
+                bgcolor=ft.Colors.RED_700
             )
             return
 
         btn_exportar_pdf.visible = False
+        btn_descargar_reporte.visible = False
         lista_resultados_columna.controls.clear()
         lbl_estado.color = ft.Colors.BLUE_600
         lbl_estado.value = "Iniciando conexión con el Poder Judicial..."
@@ -802,13 +796,8 @@ def main(page: ft.Page):
         bloquear_interfaz(True)
         page.update()
 
-        # Pasamos una copia de la lista al hilo de trabajo
         threading.Thread(target=tarea_busqueda_hilo, args=(list(criterios_lista),), daemon=True).start()
 
-    async def salir_aplicacion(e):
-        await page.window.destroy()
-
-    # Botonera Principal
     btn_buscar = ft.FilledButton(
         "Iniciar Búsqueda",
         icon=ft.Icons.SEARCH,
@@ -817,22 +806,22 @@ def main(page: ft.Page):
         color=ft.Colors.WHITE
     )
     btn_exportar_pdf = ft.FilledButton(
-        "Exportar a PDF",
+        "Generar Reporte PDF",
         icon=ft.Icons.PICTURE_AS_PDF,
         on_click=solicitar_exportar_pdf,
         bgcolor=ft.Colors.DEEP_ORANGE_700,
         color=ft.Colors.WHITE,
         visible=False
     )
-    btn_limpiar = ft.OutlinedButton("Nueva Búsqueda", icon=ft.Icons.REFRESH, on_click=limpiar_campos)
-    btn_salir = ft.OutlinedButton(
-        content=ft.Text("Salir"),
-        icon=ft.Icons.EXIT_TO_APP,
-        on_click=salir_aplicacion,
-        style=ft.ButtonStyle(color=ft.Colors.RED_700)
+    btn_descargar_reporte = ft.FilledButton(
+        "Descargar Reporte PDF",
+        icon=ft.Icons.DOWNLOAD,
+        bgcolor=ft.Colors.GREEN_700,
+        color=ft.Colors.WHITE,
+        visible=False
     )
+    btn_limpiar = ft.OutlinedButton("Nueva Búsqueda", icon=ft.Icons.REFRESH, on_click=limpiar_campos)
 
-    # Panel de Captura Estructurado
     panel_captura = ft.Container(
         content=ft.Column([
             ft.Text(
@@ -842,34 +831,21 @@ def main(page: ft.Page):
                 color=ft.Colors.GREY_600
             ),
             ft.Text("Buscador del Boletín Judicial CDMX", size=22, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_900),
-            
-            # Fila de captura rápida + botón Agregar
             ft.Row([
                 txt_expediente,
                 txt_nombre,
                 btn_agregar
-            ], alignment=ft.MainAxisAlignment.CENTER, spacing=12),
-
-            # Rejilla de criterios acumulados
+            ], alignment=ft.MainAxisAlignment.CENTER, spacing=12, wrap=True),
             contenedor_rejilla,
-            
             ft.Container(height=5),
-            # Controles de rango / cantidad de boletines
             ft.Row([
                 txt_limite,
                 chk_fechas,
                 ft.Row([txt_fecha_ini, btn_cal_ini], spacing=2),
                 ft.Row([txt_fecha_fin, btn_cal_fin], spacing=2)
-            ], alignment=ft.MainAxisAlignment.CENTER, spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-
+            ], alignment=ft.MainAxisAlignment.CENTER, spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True),
             ft.Container(height=5),
-
-            ft.Row([btn_buscar, btn_exportar_pdf, btn_limpiar, btn_salir], alignment=ft.MainAxisAlignment.CENTER, spacing=15),
-
-            ft.Column([
-                lbl_estado,
-                pb_progreso
-            ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=5),
+            ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
             ft.Column([
                 lbl_estado,
                 pb_progreso,
@@ -889,4 +865,12 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    ft.run(main)
+    puerto = int(os.environ.get("PORT", 8080))
+    os.makedirs("assets", exist_ok=True)
+    ft.run(
+        main,
+        view=ft.AppView.WEB_BROWSER,
+        host="0.0.0.0",
+        port=puerto,
+        assets_dir="assets"
+    )
