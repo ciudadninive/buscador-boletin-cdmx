@@ -19,4 +19,4 @@ RUN mkdir -p /app/assets
 
 EXPOSE 8080
 
-CMD ["python", "BusSimulPDF.py"]
+CMD ["python", "BusBoletin.py"]
