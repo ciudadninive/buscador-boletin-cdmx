@@ -21,6 +21,10 @@ R2_BUCKET_NAME = os.environ.get("R2_BUCKET_NAME", "").strip()
 R2_PUBLIC_URL = os.environ.get("R2_PUBLIC_URL", "").strip().rstrip("/")
 
 KEY_CATALOGO = "boletin_cdmx/catalogo.json"
+KEY_SOLICITUDES = "boletin_cdmx/solicitudes.json"
+KEY_ESTADO = "boletin_cdmx/estado_recolector.json"
+TIEMPO_ESPERA_RECOLECTOR_SEG = int(os.environ.get("TIEMPO_ESPERA_RECOLECTOR_SEG", "90"))
+
 R2_HABILITADO = all([R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME])
 
 _s3_client = None
@@ -100,7 +104,6 @@ def obtener_catalogo_r2() -> list:
     if not isinstance(data, list) or not data:
         raise ValueError("El catálogo en R2 está vacío o no es válido.")
 
-    # Ordenar del más reciente al más antiguo si es posible parsear la fecha
     def clave_orden(item):
         f = parsear_fecha_boletin(item.get("fecha", ""))
         return (1, f) if f else (0, date.min)
@@ -110,6 +113,7 @@ def obtener_catalogo_r2() -> list:
 
 def seleccionar_boletines_r2(limite: int = 5, fecha_ini: str = None, fecha_fin: str = None) -> list:
     catalogo = obtener_catalogo_r2()
+    max_cant = max(1, limite)
 
     if fecha_ini and fecha_fin:
         f_ini = parsear_fecha_boletin(fecha_ini)
@@ -127,9 +131,67 @@ def seleccionar_boletines_r2(limite: int = 5, fecha_ini: str = None, fecha_fin: 
 
         if not filtrados:
             raise ValueError(f"No hay boletines en R2 dentro del rango {fecha_ini} al {fecha_fin}.")
-        return filtrados
+        return filtrados[:max_cant]
 
-    return catalogo[:max(1, limite)]
+    return catalogo[:max_cant]
+
+
+def encolar_solicitud_r2(usar_rango: bool, cantidad: int, fecha_ini: str = None, fecha_fin: str = None) -> str:
+    sol_id = uuid.uuid4().hex[:8]
+    if not R2_HABILITADO or _s3_client is None:
+        return sol_id
+
+    try:
+        obj = _s3_client.get_object(Bucket=R2_BUCKET_NAME, Key=KEY_SOLICITUDES)
+        solicitudes = json.loads(obj["Body"].read().decode("utf-8"))
+        if not isinstance(solicitudes, list):
+            solicitudes = []
+    except Exception:
+        solicitudes = []
+
+    solicitudes.append({
+        "id": sol_id,
+        "modo": "rango" if usar_rango else "cantidad",
+        "cantidad": max(1, cantidad),
+        "fecha_ini": fecha_ini,
+        "fecha_fin": fecha_fin,
+        "estado": "pendiente",
+        "creada_en": datetime.now().isoformat()
+    })
+
+    _s3_client.put_object(
+        Bucket=R2_BUCKET_NAME,
+        Key=KEY_SOLICITUDES,
+        Body=json.dumps(solicitudes, ensure_ascii=False, indent=2).encode("utf-8"),
+        ContentType="application/json"
+    )
+    return sol_id
+
+
+def consultar_estado_solicitud_r2(sol_id: str) -> dict:
+    if not R2_HABILITADO or _s3_client is None:
+        return {}
+    try:
+        obj = _s3_client.get_object(Bucket=R2_BUCKET_NAME, Key=KEY_SOLICITUDES)
+        solicitudes = json.loads(obj["Body"].read().decode("utf-8"))
+        if isinstance(solicitudes, list):
+            for s in solicitudes:
+                if s.get("id") == sol_id:
+                    return s
+    except Exception:
+        pass
+    return {}
+
+
+def leer_estado_recolector_r2() -> dict:
+    if not R2_HABILITADO or _s3_client is None:
+        return {}
+    try:
+        obj = _s3_client.get_object(Bucket=R2_BUCKET_NAME, Key=KEY_ESTADO)
+        data = json.loads(obj["Body"].read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def descargar_pdf_r2(key_r2: str) -> bytes:
@@ -487,9 +549,9 @@ def main(page: ft.Page):
 
     chk_fechas = ft.Checkbox(label="Filtrar por rango de fechas", value=False)
     txt_limite = ft.TextField(
-        label="Boletines a consultar",
+        label="Núm. de boletines a consultar",
         value="5",
-        width=200,
+        width=220,
         text_align=ft.TextAlign.CENTER
     )
 
@@ -536,7 +598,6 @@ def main(page: ft.Page):
         txt_fecha_fin.disabled = not habilitado
         btn_cal_ini.disabled = not habilitado
         btn_cal_fin.disabled = not habilitado
-        txt_limite.disabled = habilitado
         page.update()
 
     chk_fechas.on_change = toggle_fechas
@@ -562,7 +623,7 @@ def main(page: ft.Page):
         txt_nombre.disabled = bloquear
         btn_agregar.disabled = bloquear
         chk_fechas.disabled = bloquear
-        txt_limite.disabled = bloquear if not chk_fechas.value else True
+        txt_limite.disabled = bloquear
         btn_buscar.disabled = bloquear
         btn_limpiar.disabled = bloquear
         if chk_fechas.value:
@@ -605,14 +666,54 @@ def main(page: ft.Page):
         page.update()
         page.run_task(txt_expediente.focus)
 
+    def _obtener_o_solicitar_boletines(limite: int, f_ini: str, f_fin: str):
+        try:
+            return seleccionar_boletines_r2(limite=limite, fecha_ini=f_ini, fecha_fin=f_fin)
+        except Exception as err_inicial:
+            sol_id = encolar_solicitud_r2(
+                usar_rango=bool(f_ini and f_fin),
+                cantidad=limite,
+                fecha_ini=f_ini,
+                fecha_fin=f_fin
+            )
+            inicio_espera = time.monotonic()
+
+            while (time.monotonic() - inicio_espera) < TIEMPO_ESPERA_RECOLECTOR_SEG:
+                estado_sol = consultar_estado_solicitud_r2(sol_id)
+                estado_rec = leer_estado_recolector_r2()
+                detalle = estado_rec.get("detalle") or estado_sol.get("estado") or "En cola para recolector local..."
+
+                def msg_espera(txt=detalle, transcurrido=int(time.monotonic() - inicio_espera)):
+                    lbl_estado.color = ft.Colors.BLUE_600
+                    lbl_estado.value = f"Solicitando boletines al recolector ({transcurrido}s): {txt}"
+                    page.update()
+                actualizar_ui(msg_espera)
+
+                if estado_sol.get("estado") == "completada":
+                    return seleccionar_boletines_r2(limite=limite, fecha_ini=f_ini, fecha_fin=f_fin)
+
+                if estado_sol.get("estado") == "error":
+                    raise RuntimeError(estado_sol.get("error") or "Error en el recolector local.")
+
+                time.sleep(3)
+
+            raise RuntimeError(
+                f"Tiempo de espera agotado ({TIEMPO_ESPERA_RECOLECTOR_SEG}s) sin respuesta del recolector local. "
+                f"Verifica que recolector_r2.py esté ejecutándose en tu equipo. Detalle: {err_inicial}"
+            )
+
     def tarea_busqueda_hilo(criterios_a_buscar: list):
         usar_rango = chk_fechas.value
         f_ini = txt_fecha_ini.value.strip() if usar_rango else None
         f_fin = txt_fecha_fin.value.strip() if usar_rango else None
-        limite = int(txt_limite.value) if txt_limite.value.isdigit() else 5
+        limite = int(txt_limite.value) if txt_limite.value.isdigit() and int(txt_limite.value) > 0 else 5
 
         resultados_acumulados = []
-        desc_filtro = f"Rango R2: {f_ini} al {f_fin}" if (f_ini and f_fin) else f"Últimos {limite} boletines en R2"
+        desc_filtro = (
+            f"Rango R2: {f_ini} al {f_fin} (máx. {limite} boletines)"
+            if (f_ini and f_fin)
+            else f"Últimos {limite} boletines en R2"
+        )
 
         try:
             def msg_ini():
@@ -621,7 +722,7 @@ def main(page: ft.Page):
                 page.update()
             actualizar_ui(msg_ini)
 
-            registros = seleccionar_boletines_r2(limite=limite, fecha_ini=f_ini, fecha_fin=f_fin)
+            registros = _obtener_o_solicitar_boletines(limite=limite, f_ini=f_ini, f_fin=f_fin)
             total = len(registros)
 
             for idx, reg in enumerate(registros, start=1):
