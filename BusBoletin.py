@@ -28,6 +28,7 @@ HEADERS = {
     "Accept-Language": "es-ES,es;q=0.9"
 }
 
+
 # --- CONFIGURACIÓN CLOUDFLARE R2 ---
 R2_ENDPOINT_URL = os.environ.get("R2_ENDPOINT_URL", "").strip()
 R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
@@ -196,6 +197,14 @@ def peticion_con_reintentos(metodo, url, max_intentos=4, **kwargs):
             elif metodo.lower() == 'post':
                 response = SESSION.post(url, **kwargs)
 
+            if response.status_code == 403:
+                print(
+                    f"[HTTP 403] {metodo.upper()} {response.url} (intento {intento}/{max_intentos}) | "
+                    f"Server: {response.headers.get('Server')} | "
+                    f"Body: {response.text[:350]!r}",
+                    flush=True
+                )
+
             if response.status_code >= 500:
                 time.sleep(4 * intento)
                 continue
@@ -203,12 +212,12 @@ def peticion_con_reintentos(metodo, url, max_intentos=4, **kwargs):
             return response
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            print(f"[NET ERR] {metodo.upper()} {url} (intento {intento}/{max_intentos}): {e}", flush=True)
             if intento == max_intentos:
                 raise e
             time.sleep(4 * intento)
 
     raise RuntimeError("El servidor del Poder Judicial no responde (Error 522 persistente).")
-
 
 def extraer_registros_desde_html(html: str, limite: int = None):
     filas = re.findall(r'<tr[^>]*>.*?</tr>', html, re.DOTALL | re.IGNORECASE)
@@ -255,6 +264,7 @@ def obtener_registros_por_rango(fecha_ini: str, fecha_fin: str, traer_todos: boo
     headers_form["X-CSRF-TOKEN"] = token
     headers_form["X-Requested-With"] = "XMLHttpRequest"
     headers_form["Referer"] = URL_BASE
+    headers_form["Origin"] = "https://consultabpj.poderjudicialcdmx.gob.mx:2096"
 
     datos_payload = {
         "_token": token,
