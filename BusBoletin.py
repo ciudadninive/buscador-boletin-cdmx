@@ -111,6 +111,19 @@ def obtener_catalogo_r2() -> list:
     return sorted(data, key=clave_orden, reverse=True)
 
 
+def _deduplicar_catalogo(catalogo: list) -> list:
+    unicos = []
+    vistas_keys = set()
+    for item in catalogo:
+        k = item.get("key_r2")
+        if k and k in vistas_keys:
+            continue
+        if k:
+            vistas_keys.add(k)
+        unicos.append(item)
+    return unicos
+
+
 def rango_cubierto_en_catalogo(fecha_ini: str, fecha_fin: str) -> bool:
     f_ini = parsear_fecha_boletin(fecha_ini)
     f_fin = parsear_fecha_boletin(fecha_fin)
@@ -120,7 +133,7 @@ def rango_cubierto_en_catalogo(fecha_ini: str, fecha_fin: str) -> bool:
         f_ini, f_fin = f_fin, f_ini
 
     try:
-        catalogo = obtener_catalogo_r2()
+        catalogo = _deduplicar_catalogo(obtener_catalogo_r2())
     except Exception:
         return False
 
@@ -135,15 +148,10 @@ def rango_cubierto_en_catalogo(fecha_ini: str, fecha_fin: str) -> bool:
     fecha_max_cat = max(fechas_validas)
     en_rango = [f for f in fechas_validas if f_ini <= f <= f_fin]
 
-    # Si no hay ningún boletín en el rango o se pide una fecha inicial anterior
-    # a lo más antiguo ya recolectado, solicitamos completar el rango.
     if not en_rango:
         return False
     if f_ini < fecha_min_cat:
         return False
-
-    # Si la fecha final pedida es posterior a lo más reciente en el catálogo,
-    # puede haber boletines nuevos por recolectar.
     if f_fin > fecha_max_cat:
         return False
 
@@ -151,7 +159,7 @@ def rango_cubierto_en_catalogo(fecha_ini: str, fecha_fin: str) -> bool:
 
 
 def seleccionar_boletines_r2(limite: int = 5, fecha_ini: str = None, fecha_fin: str = None, es_rango: bool = False) -> list:
-    catalogo = obtener_catalogo_r2()
+    unicos = _deduplicar_catalogo(obtener_catalogo_r2())
 
     if es_rango and fecha_ini and fecha_fin:
         f_ini = parsear_fecha_boletin(fecha_ini)
@@ -162,16 +170,20 @@ def seleccionar_boletines_r2(limite: int = 5, fecha_ini: str = None, fecha_fin: 
             f_ini, f_fin = f_fin, f_ini
 
         filtrados = []
-        for item in catalogo:
+        fechas_vistas = set()
+        for item in unicos:
             f_bol = parsear_fecha_boletin(item.get("fecha", ""))
             if f_bol and f_ini <= f_bol <= f_fin:
+                if f_bol in fechas_vistas:
+                    continue
+                fechas_vistas.add(f_bol)
                 filtrados.append(item)
 
         if not filtrados:
             raise ValueError(f"No hay boletines en R2 dentro del rango {fecha_ini} al {fecha_fin}.")
         return filtrados
 
-    return catalogo[:max(1, limite)]
+    return unicos[:max(1, limite)]
 
 
 def encolar_solicitud_r2(usar_rango: bool, cantidad: int = None, fecha_ini: str = None, fecha_fin: str = None) -> str:
@@ -665,6 +677,7 @@ def main(page: ft.Page):
         txt_limite.disabled = bloquear if not chk_fechas.value else True
         btn_buscar.disabled = bloquear
         btn_limpiar.disabled = bloquear
+        btn_salir.disabled = bloquear
         if chk_fechas.value:
             txt_fecha_ini.disabled = bloquear
             txt_fecha_fin.disabled = bloquear
@@ -715,7 +728,7 @@ def main(page: ft.Page):
 
             def msg_espera(txt=detalle, transcurrido=int(time.monotonic() - inicio_espera)):
                 lbl_estado.color = ft.Colors.BLUE_600
-                lbl_estado.value = f"Sincronizando rango con recolector ({transcurrido}s): {txt}"
+                lbl_estado.value = f"Sincronizando con recolector ({transcurrido}s): {txt}"
                 page.update()
             actualizar_ui(msg_espera)
 
@@ -735,7 +748,6 @@ def main(page: ft.Page):
 
     def _obtener_o_solicitar_boletines(limite: int, f_ini: str, f_fin: str, es_rango: bool):
         if es_rango:
-            # Verifica primero en catalogo.json si el rango ya está cubierto
             if rango_cubierto_en_catalogo(f_ini, f_fin):
                 try:
                     return seleccionar_boletines_r2(limite=limite, fecha_ini=f_ini, fecha_fin=f_fin, es_rango=True)
@@ -751,17 +763,17 @@ def main(page: ft.Page):
             _esperar_solicitud_r2(sol_id)
             return seleccionar_boletines_r2(limite=limite, fecha_ini=f_ini, fecha_fin=f_fin, es_rango=True)
 
+        sol_id = encolar_solicitud_r2(
+            usar_rango=False,
+            cantidad=limite,
+            fecha_ini=None,
+            fecha_fin=None
+        )
         try:
-            return seleccionar_boletines_r2(limite=limite, fecha_ini=None, fecha_fin=None, es_rango=False)
-        except Exception as err_inicial:
-            sol_id = encolar_solicitud_r2(
-                usar_rango=False,
-                cantidad=limite,
-                fecha_ini=None,
-                fecha_fin=None
-            )
-            _esperar_solicitud_r2(sol_id, err_previo=err_inicial)
-            return seleccionar_boletines_r2(limite=limite, fecha_ini=None, fecha_fin=None, es_rango=False)
+            _esperar_solicitud_r2(sol_id)
+        except Exception:
+            pass
+        return seleccionar_boletines_r2(limite=limite, fecha_ini=None, fecha_fin=None, es_rango=False)
 
     def tarea_busqueda_hilo(criterios_a_buscar: list):
         usar_rango = chk_fechas.value
@@ -771,10 +783,11 @@ def main(page: ft.Page):
         limite = int(txt_limite.value) if txt_limite.value.isdigit() and int(txt_limite.value) > 0 else 5
 
         resultados_acumulados = []
+        controles_resultados = []
         desc_filtro = (
             f"Rango R2: {f_ini} al {f_fin} (todos los boletines del rango)"
             if es_rango_activo
-            else f"Últimos {limite} boletines en R2"
+            else f"Últimos {limite} boletines publicados"
         )
 
         try:
@@ -783,7 +796,7 @@ def main(page: ft.Page):
                 lbl_estado.value = (
                     f"Verificando rango {f_ini} al {f_fin} en catálogo R2..."
                     if es_rango_activo
-                    else "Consultando catálogo de boletines en R2..."
+                    else f"Consultando los últimos {limite} boletines publicados..."
                 )
                 page.update()
             actualizar_ui(msg_ini)
@@ -844,37 +857,30 @@ def main(page: ft.Page):
                             )
                         )
 
-                    def agregar_resultado_exito(h_text=header_text, c_ctrls=coincidencias_controls, n_h=len(hallazgos)):
-                        lista_resultados_columna.controls.append(
-                            ft.ExpansionTile(
-                                title=ft.Text(h_text, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_800),
-                                subtitle=ft.Text(f"Se encontraron {n_h} coincidencia(s) en la rejilla"),
-                                controls=c_ctrls
-                            )
+                    controles_resultados.append(
+                        ft.ExpansionTile(
+                            title=ft.Text(header_text, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_800),
+                            subtitle=ft.Text(f"Se encontraron {len(hallazgos)} coincidencia(s) en la rejilla"),
+                            controls=coincidencias_controls
                         )
-                        page.update()
-
-                    actualizar_ui(agregar_resultado_exito)
+                    )
                 else:
-                    def agregar_resultado_vacio(h_text=header_text):
-                        lista_resultados_columna.controls.append(
-                            ft.ListTile(
-                                title=ft.Text(h_text),
-                                subtitle=ft.Text("     Ninguno de los registros se encuentran en este boletín.", italic=True)
-                            )
+                    controles_resultados.append(
+                        ft.ListTile(
+                            title=ft.Text(header_text),
+                            subtitle=ft.Text("     Ninguno de los registros se encuentran en este boletín.", italic=True)
                         )
-                        page.update()
-
-                    actualizar_ui(agregar_resultado_vacio)
+                    )
 
             def fin_exito():
+                lista_resultados_columna.controls = controles_resultados
                 ultimo_reporte["criterios"] = criterios_a_buscar
                 ultimo_reporte["parametros"] = desc_filtro
                 ultimo_reporte["boletines"] = resultados_acumulados
 
                 pb_progreso.value = 1.0
                 lbl_estado.color = ft.Colors.GREEN_700
-                alcance_txt = f"dentro del rango {f_ini} al {f_fin}" if es_rango_activo else "desde R2"
+                alcance_txt = f"dentro del rango {f_ini} al {f_fin}" if es_rango_activo else "más recientes"
                 lbl_estado.value = (
                     f"¡Búsqueda finalizada! Se encontraron y procesaron {total} boletines {alcance_txt} "
                     f"para {len(criterios_a_buscar)} registro(s)."
@@ -923,6 +929,46 @@ def main(page: ft.Page):
 
         threading.Thread(target=tarea_busqueda_hilo, args=(list(criterios_lista),), daemon=True).start()
 
+    panel_salida = ft.Container(
+        content=ft.Column([
+            ft.Icon(ft.Icons.EXIT_TO_APP, size=48, color=ft.Colors.BLUE_900),
+            ft.Text("Has salido de la sesión del buscador", size=20, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_900),
+            ft.Text(
+                "Los datos de tu sesión actual se limpiaron. Puedes cerrar esta pestaña del navegador o volver a iniciar.",
+                size=13,
+                color=ft.Colors.GREY_700,
+                text_align=ft.TextAlign.CENTER
+            ),
+            ft.Container(height=8),
+            ft.FilledButton(
+                "Volver al Buscador",
+                icon=ft.Icons.LOGIN,
+                bgcolor=ft.Colors.BLUE_700,
+                color=ft.Colors.WHITE,
+                on_click=lambda e: _volver_a_aplicacion()
+            )
+        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
+        padding=40,
+        alignment=ft.Alignment.CENTER,
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+        border_radius=12,
+        visible=False
+    )
+
+    def _salir_aplicacion(e=None):
+        limpiar_campos()
+        panel_captura.visible = False
+        resultados_container.visible = False
+        panel_salida.visible = True
+        page.update()
+
+    def _volver_a_aplicacion():
+        panel_salida.visible = False
+        panel_captura.visible = True
+        resultados_container.visible = True
+        page.update()
+        page.run_task(txt_expediente.focus)
+
     btn_buscar = ft.FilledButton(
         "Iniciar Búsqueda",
         icon=ft.Icons.SEARCH,
@@ -946,6 +992,11 @@ def main(page: ft.Page):
         visible=False
     )
     btn_limpiar = ft.OutlinedButton("Nueva Búsqueda", icon=ft.Icons.REFRESH, on_click=limpiar_campos)
+    btn_salir = ft.OutlinedButton(
+        "Salir",
+        icon=ft.Icons.EXIT_TO_APP,
+        on_click=_salir_aplicacion
+    )
 
     panel_captura = ft.Container(
         content=ft.Column([
@@ -970,7 +1021,7 @@ def main(page: ft.Page):
                 ft.Row([txt_fecha_fin, btn_cal_fin], spacing=2)
             ], alignment=ft.MainAxisAlignment.CENTER, spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True),
             ft.Container(height=5),
-            ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
+            ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar, btn_salir], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
             ft.Column([
                 lbl_estado,
                 pb_progreso,
@@ -985,7 +1036,8 @@ def main(page: ft.Page):
 
     page.add(
         panel_captura,
-        resultados_container
+        resultados_container,
+        panel_salida
     )
 
 
