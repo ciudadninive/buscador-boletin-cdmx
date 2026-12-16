@@ -380,7 +380,7 @@ def main(page: ft.Page):
                 "Reporte PDF generado. Haz clic en 'Descargar Reporte PDF' para abrirlo o guardarlo.",
                 bgcolor=ft.Colors.GREEN_800
             )
-            page.launch_url(url_descarga)
+            page.update()
         except Exception as ex:
             traceback.print_exc()
             mostrar_mensaje(
