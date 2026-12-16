@@ -599,9 +599,9 @@ def main(page: ft.Page):
 
     chk_fechas = ft.Checkbox(label="Filtrar por rango de fechas", value=False)
     txt_limite = ft.TextField(
-        label="Núm. de boletines a consultar",
+        label="Núm. de boletines",
         value="5",
-        width=220,
+        width=155,
         text_align=ft.TextAlign.CENTER
     )
 
@@ -609,14 +609,14 @@ def main(page: ft.Page):
         label="Fecha Inicial",
         hint_text="YYYY-MM-DD",
         value="2026-12-09",
-        width=200,
+        width=150,
         disabled=True
     )
     txt_fecha_fin = ft.TextField(
         label="Fecha Final",
         hint_text="YYYY-MM-DD",
         value="2026-12-16",
-        width=200,
+        width=150,
         disabled=True
     )
 
@@ -998,6 +998,16 @@ def main(page: ft.Page):
         on_click=_salir_aplicacion
     )
 
+    fila_filtros = ft.Container(
+        content=ft.Row([
+            txt_limite,
+            chk_fechas,
+            ft.Row([txt_fecha_ini, btn_cal_ini], spacing=0),
+            ft.Row([txt_fecha_fin, btn_cal_fin], spacing=0)
+        ], alignment=ft.MainAxisAlignment.CENTER, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=False),
+        scroll=ft.ScrollMode.AUTO
+    )
+
     panel_captura = ft.Container(
         content=ft.Column([
             ft.Text(
@@ -1014,12 +1024,7 @@ def main(page: ft.Page):
             ], alignment=ft.MainAxisAlignment.CENTER, spacing=12, wrap=True),
             contenedor_rejilla,
             ft.Container(height=5),
-            ft.Row([
-                txt_limite,
-                chk_fechas,
-                ft.Row([txt_fecha_ini, btn_cal_ini], spacing=2),
-                ft.Row([txt_fecha_fin, btn_cal_fin], spacing=2)
-            ], alignment=ft.MainAxisAlignment.CENTER, spacing=15, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True),
+            fila_filtros,
             ft.Container(height=5),
             ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar, btn_salir], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
             ft.Column([
