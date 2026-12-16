@@ -594,7 +594,7 @@ def main(page: ft.Page):
     lista_resultados_columna = ft.Column(scroll=ft.ScrollMode.AUTO)
     resultados_container = ft.Container(
         content=lista_resultados_columna,
-        min_height=300,
+        height=300,
         padding=15,
         bgcolor=ft.Colors.SURFACE,
         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
