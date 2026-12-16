@@ -1004,8 +1004,7 @@ def main(page: ft.Page):
             chk_fechas,
             ft.Row([txt_fecha_ini, btn_cal_ini], spacing=0),
             ft.Row([txt_fecha_fin, btn_cal_fin], spacing=0)
-        ], alignment=ft.MainAxisAlignment.CENTER, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=False),
-        scroll=ft.ScrollMode.AUTO
+        ], alignment=ft.MainAxisAlignment.CENTER, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=False, scroll=ft.ScrollMode.AUTO),
     )
 
     panel_captura = ft.Container(
