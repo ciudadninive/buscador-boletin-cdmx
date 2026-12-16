@@ -1,33 +1,17 @@
 import io
 import os
 import re
+import json
 import time
 import uuid
-import urllib.parse
 import threading
 import traceback
-from datetime import datetime
-import requests
+from datetime import datetime, date
 import boto3
 from botocore.config import Config
 from pypdf import PdfReader, PdfWriter
 from fpdf import FPDF
 import flet as ft
-
-SESSION = requests.Session()
-
-from urllib3.exceptions import InsecureRequestWarning
-requests.urllib3.disable_warnings(InsecureRequestWarning)
-
-URL_BASE = "https://consultabpj.poderjudicialcdmx.gob.mx:2096/consultaboletinpjcdmx"
-URL_FILTRAR = f"{URL_BASE}/filtrar"
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "es-ES,es;q=0.9"
-}
-
 
 # --- CONFIGURACIÓN CLOUDFLARE R2 ---
 R2_ENDPOINT_URL = os.environ.get("R2_ENDPOINT_URL", "").strip()
@@ -36,6 +20,7 @@ R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
 R2_BUCKET_NAME = os.environ.get("R2_BUCKET_NAME", "").strip()
 R2_PUBLIC_URL = os.environ.get("R2_PUBLIC_URL", "").strip().rstrip("/")
 
+KEY_CATALOGO = "boletin_cdmx/catalogo.json"
 R2_HABILITADO = all([R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME])
 
 _s3_client = None
@@ -48,6 +33,34 @@ if R2_HABILITADO:
         config=Config(signature_version="s3v4"),
         region_name="auto"
     )
+
+MESES_ES = {
+    "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
+    "jul": 7, "ago": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12
+}
+
+
+def parsear_fecha_boletin(fecha_str: str):
+    if not fecha_str:
+        return None
+    s = fecha_str.strip()
+    m = re.match(r"^(\d{1,2})-([a-zA-Z]{3,4})\.?-(\d{4})$", s)
+    if m:
+        dia = int(m.group(1))
+        mes_txt = m.group(2).lower()[:3]
+        anio = int(m.group(3))
+        mes = MESES_ES.get(mes_txt)
+        if mes:
+            try:
+                return date(anio, mes, dia)
+            except ValueError:
+                return None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def publicar_pdf_en_nube(pdf_bytes: bytes, nombre_archivo: str, carpeta_sesion: str) -> str:
@@ -75,6 +88,55 @@ def publicar_pdf_en_nube(pdf_bytes: bytes, nombre_archivo: str, carpeta_sesion: 
     with open(ruta_local, "wb") as f:
         f.write(pdf_bytes)
     return f"/descargas/{carpeta_sesion}/{nombre_archivo}"
+
+
+def obtener_catalogo_r2() -> list:
+    if not R2_HABILITADO or _s3_client is None:
+        raise RuntimeError("Faltan variables de entorno de Cloudflare R2 en el servidor.")
+
+    obj = _s3_client.get_object(Bucket=R2_BUCKET_NAME, Key=KEY_CATALOGO)
+    contenido = obj["Body"].read().decode("utf-8")
+    data = json.loads(contenido)
+    if not isinstance(data, list) or not data:
+        raise ValueError("El catálogo en R2 está vacío o no es válido.")
+
+    # Ordenar del más reciente al más antiguo si es posible parsear la fecha
+    def clave_orden(item):
+        f = parsear_fecha_boletin(item.get("fecha", ""))
+        return (1, f) if f else (0, date.min)
+
+    return sorted(data, key=clave_orden, reverse=True)
+
+
+def seleccionar_boletines_r2(limite: int = 5, fecha_ini: str = None, fecha_fin: str = None) -> list:
+    catalogo = obtener_catalogo_r2()
+
+    if fecha_ini and fecha_fin:
+        f_ini = parsear_fecha_boletin(fecha_ini)
+        f_fin = parsear_fecha_boletin(fecha_fin)
+        if not f_ini or not f_fin:
+            raise ValueError("Formato de fecha inválido. Usa YYYY-MM-DD.")
+        if f_ini > f_fin:
+            f_ini, f_fin = f_fin, f_ini
+
+        filtrados = []
+        for item in catalogo:
+            f_bol = parsear_fecha_boletin(item.get("fecha", ""))
+            if f_bol and f_ini <= f_bol <= f_fin:
+                filtrados.append(item)
+
+        if not filtrados:
+            raise ValueError(f"No hay boletines en R2 dentro del rango {fecha_ini} al {fecha_fin}.")
+        return filtrados
+
+    return catalogo[:max(1, limite)]
+
+
+def descargar_pdf_r2(key_r2: str) -> bytes:
+    if not R2_HABILITADO or _s3_client is None:
+        raise RuntimeError("Cliente R2 no inicializado.")
+    obj = _s3_client.get_object(Bucket=R2_BUCKET_NAME, Key=key_r2)
+    return obj["Body"].read()
 
 
 def _limpiar_texto_fpdf(texto: str, max_palabra: int = 85) -> str:
@@ -189,126 +251,7 @@ def generar_reporte_pdf_bytes(criterios: list, parametros_filtro: str, resultado
     return bytes(pdf.output())
 
 
-def peticion_con_reintentos(metodo, url, max_intentos=4, **kwargs):
-    for intento in range(1, max_intentos + 1):
-        try:
-            if metodo.lower() == 'get':
-                response = SESSION.get(url, **kwargs)
-            elif metodo.lower() == 'post':
-                response = SESSION.post(url, **kwargs)
-
-            if response.status_code == 403:
-                print(
-                    f"[HTTP 403] {metodo.upper()} {response.url} (intento {intento}/{max_intentos}) | "
-                    f"Server: {response.headers.get('Server')} | "
-                    f"Body: {response.text[:350]!r}",
-                    flush=True
-                )
-
-            if response.status_code >= 500:
-                time.sleep(4 * intento)
-                continue
-
-            return response
-
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-            print(f"[NET ERR] {metodo.upper()} {url} (intento {intento}/{max_intentos}): {e}", flush=True)
-            if intento == max_intentos:
-                raise e
-            time.sleep(4 * intento)
-
-    raise RuntimeError("El servidor del Poder Judicial no responde (Error 522 persistente).")
-
-def extraer_registros_desde_html(html: str, limite: int = None):
-    filas = re.findall(r'<tr[^>]*>.*?</tr>', html, re.DOTALL | re.IGNORECASE)
-    registros = []
-
-    for fila in filas:
-        match_fecha = re.search(r'\b\d{1,2}-[a-z]{3,4}\.-\d{4}\b', fila, re.IGNORECASE)
-        match_pdf = re.search(r'href=["\']([^"\']+\.pdf.*?)["\']', fila, re.IGNORECASE)
-
-        if match_fecha and match_pdf:
-            fecha = match_fecha.group(0)
-            url_relativa = match_pdf.group(1)
-            url_pdf = urllib.parse.urljoin(URL_BASE, url_relativa)
-
-            registros.append({"fecha": fecha, "url_pdf": url_pdf})
-
-            if limite is not None and len(registros) == limite:
-                break
-
-    return registros
-
-
-def obtener_primeros_n_registros(limite: int = 5):
-    response = peticion_con_reintentos('get', URL_BASE, headers=HEADERS, verify=False, timeout=60)
-    response.raise_for_status()
-    return extraer_registros_desde_html(response.text, limite=limite)
-
-
-def obtener_registros_por_rango(fecha_ini: str, fecha_fin: str, traer_todos: bool = True, limite: int = None):
-    response_get = peticion_con_reintentos('get', URL_BASE, headers=HEADERS, verify=False, timeout=60)
-    response_get.raise_for_status()
-    html_inicial = response_get.text
-
-    match = re.search(r'name=["\']_token["\'][^>]*value=["\']([^"\']+)["\']', html_inicial, re.IGNORECASE)
-    if not match:
-        match = re.search(r'value=["\']([^"\']+)["\'][^>]*name=["\']_token["\']', html_inicial, re.IGNORECASE)
-
-    if not match:
-        raise ValueError("No se pudo extraer el _token de seguridad de la página.")
-
-    token = match.group(1)
-
-    headers_form = HEADERS.copy()
-    headers_form["X-CSRF-TOKEN"] = token
-    headers_form["X-Requested-With"] = "XMLHttpRequest"
-    headers_form["Referer"] = URL_BASE
-    headers_form["Origin"] = "https://consultabpj.poderjudicialcdmx.gob.mx:2096"
-
-    datos_payload = {
-        "_token": token,
-        "fechainicial": fecha_ini,
-        "fechafinal": fecha_fin,
-        "MyTable_length": "-1" if traer_todos else str(limite or 10)
-    }
-
-    response_post = peticion_con_reintentos('post', URL_FILTRAR, data=datos_payload, headers=headers_form, verify=False, timeout=60)
-    response_post.raise_for_status()
-
-    registros = []
-    try:
-        data_json = response_post.json()
-        html_contenido = ""
-        if isinstance(data_json, dict):
-            for clave in ["data", "aaData", "html", "table"]:
-                if clave in data_json:
-                    val = data_json[clave]
-                    if isinstance(val, list):
-                        html_contenido += "".join([str(item) for item in val])
-                    elif isinstance(val, str):
-                        html_contenido += val
-        if html_contenido:
-            registros = extraer_registros_desde_html(html_contenido, limite=None if traer_todos else limite)
-    except Exception:
-        pass
-
-    if not registros:
-        html_resultado = response_post.text
-        if html_resultado:
-            registros = extraer_registros_desde_html(html_resultado, limite=None if traer_todos else limite)
-
-    if not registros:
-        raise ValueError(f"No se pudieron extraer registros para el rango {fecha_ini} al {fecha_fin}.")
-
-    return registros
-
-
-def procesar_pdf_multiples_criterios(url_pdf: str, criterios_busqueda: list, fecha_publicacion: str, carpeta_sesion: str):
-    response = peticion_con_reintentos('get', url_pdf, headers=HEADERS, verify=False, timeout=45)
-    response.raise_for_status()
-    pdf_bytes = response.content
-
+def procesar_pdf_bytes_multiples_criterios(pdf_bytes: bytes, criterios_busqueda: list, fecha_publicacion: str, carpeta_sesion: str):
     reader = PdfReader(io.BytesIO(pdf_bytes))
     paginas = len(reader.pages)
     resultados = []
@@ -553,14 +496,14 @@ def main(page: ft.Page):
     txt_fecha_ini = ft.TextField(
         label="Fecha Inicial",
         hint_text="YYYY-MM-DD",
-        value="2026-08-01",
+        value="2026-12-09",
         width=200,
         disabled=True
     )
     txt_fecha_fin = ft.TextField(
         label="Fecha Final",
         hint_text="YYYY-MM-DD",
-        value="2026-09-15",
+        value="2026-12-16",
         width=200,
         disabled=True
     )
@@ -647,9 +590,9 @@ def main(page: ft.Page):
         chk_fechas.value = False
         txt_limite.value = "5"
         txt_limite.disabled = False
-        txt_fecha_ini.value = "2026-08-01"
+        txt_fecha_ini.value = "2026-12-09"
         txt_fecha_ini.disabled = True
-        txt_fecha_fin.value = "2026-09-15"
+        txt_fecha_fin.value = "2026-12-16"
         txt_fecha_fin.disabled = True
         btn_cal_ini.disabled = True
         btn_cal_fin.disabled = True
@@ -669,46 +612,43 @@ def main(page: ft.Page):
         limite = int(txt_limite.value) if txt_limite.value.isdigit() else 5
 
         resultados_acumulados = []
-        desc_filtro = f"Rango: {f_ini} al {f_fin}" if (f_ini and f_fin) else f"Últimos {limite} boletines"
+        desc_filtro = f"Rango R2: {f_ini} al {f_fin}" if (f_ini and f_fin) else f"Últimos {limite} boletines en R2"
 
         try:
-            if f_ini and f_fin:
-                def msg_ini():
-                    lbl_estado.value = f"Consultando catálogo por rango ({f_ini} al {f_fin})..."
-                    page.update()
-                actualizar_ui(msg_ini)
-                registros = obtener_registros_por_rango(f_ini, f_fin, traer_todos=True)
-            else:
-                def msg_ini_lim():
-                    lbl_estado.value = f"Obteniendo los primeros {limite} registros..."
-                    page.update()
-                actualizar_ui(msg_ini_lim)
-                registros = obtener_primeros_n_registros(limite)
+            def msg_ini():
+                lbl_estado.color = ft.Colors.BLUE_600
+                lbl_estado.value = "Consultando catálogo de boletines en R2..."
+                page.update()
+            actualizar_ui(msg_ini)
 
+            registros = seleccionar_boletines_r2(limite=limite, fecha_ini=f_ini, fecha_fin=f_fin)
             total = len(registros)
 
             for idx, reg in enumerate(registros, start=1):
                 porcentaje = (idx - 1) / total
+                fecha_bol = reg.get("fecha", "S/F")
+                key_r2 = reg.get("key_r2", "")
 
-                def progreso_step(i=idx, p=porcentaje, f=reg['fecha']):
+                def progreso_step(i=idx, p=porcentaje, f=fecha_bol):
                     pb_progreso.value = p
-                    lbl_estado.value = f"Analizando boletín {i} de {total} ({f}) para {len(criterios_a_buscar)} registro(s)... [{int(p * 100)}%]"
+                    lbl_estado.value = f"Leyendo boletín {i} de {total} ({f}) desde R2... [{int(p * 100)}%]"
                     page.update()
                 actualizar_ui(progreso_step)
 
-                paginas, hallazgos, num_boletin = procesar_pdf_multiples_criterios(
-                    reg["url_pdf"], criterios_a_buscar, reg["fecha"], carpeta_sesion
+                pdf_bytes = descargar_pdf_r2(key_r2)
+                paginas, hallazgos, num_boletin = procesar_pdf_bytes_multiples_criterios(
+                    pdf_bytes, criterios_a_buscar, fecha_bol, carpeta_sesion
                 )
 
                 resultados_acumulados.append({
                     "consecutivo": idx,
                     "numero": num_boletin,
-                    "fecha": reg["fecha"],
+                    "fecha": fecha_bol,
                     "paginas": paginas,
                     "hallazgos": hallazgos
                 })
 
-                header_text = f"{idx}) Fecha de publicación: {reg['fecha']} [ Boletín No. {num_boletin} ] (Total páginas: {paginas})"
+                header_text = f"{idx}) Fecha de publicación: {fecha_bol} [ Boletín No. {num_boletin} ] (Total páginas: {paginas})"
 
                 if hallazgos:
                     coincidencias_controls = []
@@ -764,13 +704,15 @@ def main(page: ft.Page):
                 ultimo_reporte["boletines"] = resultados_acumulados
 
                 pb_progreso.value = 1.0
-                lbl_estado.value = f"¡Búsqueda finalizada! Se procesaron {total} boletines para {len(criterios_a_buscar)} registro(s)."
+                lbl_estado.color = ft.Colors.GREEN_700
+                lbl_estado.value = f"¡Búsqueda finalizada! Se procesaron {total} boletines desde R2 para {len(criterios_a_buscar)} registro(s)."
                 btn_exportar_pdf.visible = True
                 page.update()
 
             actualizar_ui(fin_exito)
 
         except Exception as ex:
+            traceback.print_exc()
             def mostrar_error(err=str(ex)):
                 lbl_estado.value = f"Ocurrió un error: {err}"
                 lbl_estado.color = ft.Colors.RED_700
@@ -799,7 +741,7 @@ def main(page: ft.Page):
         btn_descargar_reporte.visible = False
         lista_resultados_columna.controls.clear()
         lbl_estado.color = ft.Colors.BLUE_600
-        lbl_estado.value = "Iniciando conexión con el Poder Judicial..."
+        lbl_estado.value = "Conectando con el repositorio de boletines en R2..."
         pb_progreso.visible = True
         pb_progreso.value = None
 
