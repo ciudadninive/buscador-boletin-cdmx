@@ -6,7 +6,8 @@ import time
 import uuid
 import threading
 import traceback
-from datetime import datetime, date
+from datetime import datetime, date, timezone, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import boto3
 from botocore.config import Config
 from pypdf import PdfReader, PdfWriter
@@ -42,6 +43,14 @@ MESES_ES = {
     "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
     "jul": 7, "ago": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12
 }
+
+
+def ahora_mexico() -> datetime:
+    try:
+        tz = ZoneInfo("America/Mexico_City")
+    except ZoneInfoNotFoundError:
+        tz = timezone(timedelta(hours=-6))
+    return datetime.now(tz)
 
 
 def parsear_fecha_boletin(fecha_str: str):
@@ -206,7 +215,7 @@ def encolar_solicitud_r2(usar_rango: bool, cantidad: int = None, fecha_ini: str 
         "fecha_ini": fecha_ini,
         "fecha_fin": fecha_fin,
         "estado": "pendiente",
-        "creada_en": datetime.now().isoformat()
+        "creada_en": ahora_mexico().isoformat()
     })
 
     _s3_client.put_object(
@@ -292,8 +301,8 @@ def generar_reporte_pdf_bytes(criterios: list, parametros_filtro: str, resultado
 
     pdf.set_font("Helvetica", "I", 9)
     pdf.set_text_color(100, 100, 100)
-    fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    meta_texto = _limpiar_texto_fpdf(f"Generado el: {fecha_emision} | {parametros_filtro}")
+    fecha_emision = ahora_mexico().strftime("%d/%m/%Y %H:%M:%S")
+    meta_texto = _limpiar_texto_fpdf(f"Generado el: {fecha_emision} (CDMX) | {parametros_filtro}")
     pdf.cell(0, 6, meta_texto, new_x="LMARGIN", new_y="NEXT", align="C")
     pdf.ln(6)
 
@@ -476,7 +485,7 @@ def main(page: ft.Page):
             lbl_estado.value = "Generando y subiendo reporte PDF..."
             page.update()
 
-            fecha_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+            fecha_tag = ahora_mexico().strftime("%Y%m%d_%H%M%S")
             nombre_reporte = f"Reporte_Boletin_CDMX_{fecha_tag}.pdf"
             pdf_bytes = generar_reporte_pdf_bytes(
                 ultimo_reporte["criterios"],
@@ -514,17 +523,17 @@ def main(page: ft.Page):
 
     tabla_criterios = ft.DataTable(
         columns=[
-            ft.DataColumn(ft.Text("#", weight=ft.FontWeight.BOLD)),
-            ft.DataColumn(ft.Text("Expediente", weight=ft.FontWeight.BOLD)),
-            ft.DataColumn(ft.Text("Nombre / Apellido", weight=ft.FontWeight.BOLD)),
-            ft.DataColumn(ft.Text("Acción", weight=ft.FontWeight.BOLD)),
+            ft.DataColumn(ft.Text("#", weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_900)),
+            ft.DataColumn(ft.Text("Expediente", weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_900)),
+            ft.DataColumn(ft.Text("Nombre / Apellido", weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_900)),
+            ft.DataColumn(ft.Text("Acción", weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_900)),
         ],
         rows=[],
         heading_row_height=36,
-        heading_row_color=ft.Colors.GREY_300,
-        data_row_min_height=38,
-        data_row_max_height=42,
-        column_spacing=30,
+        heading_row_color=ft.Colors.BLUE_GREY_300,
+        data_row_min_height=40,
+        data_row_max_height=44,
+        column_spacing=24,
     )
 
     def refrescar_tabla():
@@ -532,14 +541,15 @@ def main(page: ft.Page):
         for idx, item in enumerate(criterios_lista):
             tabla_criterios.rows.append(
                 ft.DataRow(
+                    color=ft.Colors.BLUE_GREY_50 if idx % 2 == 0 else ft.Colors.BLUE_GREY_100,
                     cells=[
-                        ft.DataCell(ft.Text(str(idx + 1))),
-                        ft.DataCell(ft.Text(item["expediente"] or "—", weight=ft.FontWeight.W_500)),
-                        ft.DataCell(ft.Text(item["nombre"] or "—")),
+                        ft.DataCell(ft.Text(str(idx + 1), color=ft.Colors.GREY_900, weight=ft.FontWeight.W_600)),
+                        ft.DataCell(ft.Text(item["expediente"] or "—", color=ft.Colors.GREY_900, weight=ft.FontWeight.W_700)),
+                        ft.DataCell(ft.Text(item["nombre"] or "—", color=ft.Colors.GREY_900, weight=ft.FontWeight.W_600)),
                         ft.DataCell(
                             ft.IconButton(
                                 icon=ft.Icons.DELETE_OUTLINE,
-                                icon_color=ft.Colors.RED_600,
+                                icon_color=ft.Colors.RED_800,
                                 tooltip="Eliminar registro",
                                 on_click=lambda e, i=idx: eliminar_criterio(i)
                             )
@@ -580,10 +590,11 @@ def main(page: ft.Page):
     txt_nombre.on_submit = agregar_criterio
 
     btn_agregar = ft.FilledButton(
-        "Agregar a Búsqueda",
+        "Agregar",
         icon=ft.Icons.ADD,
         on_click=agregar_criterio,
-        height=48,
+        height=38,
+        width=125,
         bgcolor=ft.Colors.GREEN_900,
         color=ft.Colors.WHITE
     )
@@ -591,8 +602,8 @@ def main(page: ft.Page):
         content=ft.Column([tabla_criterios], scroll=ft.ScrollMode.AUTO),
         height=220,
         width=780,
-        bgcolor=ft.Colors.GREY_200,
-        border=ft.Border.all(1, ft.Colors.GREY_400),
+        bgcolor=ft.Colors.BLUE_GREY_200,
+        border=ft.Border.all(1, ft.Colors.BLUE_GREY_400),
         border_radius=8,
         padding=5
     )
@@ -995,8 +1006,22 @@ def main(page: ft.Page):
     btn_salir = ft.OutlinedButton(
         "Salir",
         icon=ft.Icons.EXIT_TO_APP,
+        height=34,
         on_click=_salir_aplicacion
     )
+
+    fila_encabezado = ft.Row([
+        ft.Column([
+            ft.Text(
+                "Desarrollado por Enrique Montoya Zeferino",
+                size=11,
+                italic=True,
+                color=ft.Colors.GREY_600
+            ),
+            ft.Text("Buscador del Boletín Judicial CDMX", size=22, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_900),
+        ], spacing=2),
+        btn_salir
+    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.START)
 
     fila_filtros = ft.Container(
         content=ft.Row([
@@ -1009,13 +1034,7 @@ def main(page: ft.Page):
 
     panel_captura = ft.Container(
         content=ft.Column([
-            ft.Text(
-                "Desarrollado por Enrique Montoya Zeferino",
-                size=11,
-                italic=True,
-                color=ft.Colors.GREY_600
-            ),
-            ft.Text("Buscador del Boletín Judicial CDMX", size=22, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_900),
+            fila_encabezado,
             ft.Row([
                 txt_expediente,
                 txt_nombre,
@@ -1025,7 +1044,7 @@ def main(page: ft.Page):
             ft.Container(height=5),
             fila_filtros,
             ft.Container(height=5),
-            ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar, btn_salir], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
+            ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
             ft.Column([
                 lbl_estado,
                 pb_progreso,
