@@ -1010,18 +1010,32 @@ def main(page: ft.Page):
         on_click=_salir_aplicacion
     )
 
-    fila_encabezado = ft.Row([
-        ft.Column([
-            ft.Text(
-                "Desarrollado por Enrique Montoya Zeferino",
-                size=11,
-                italic=True,
-                color=ft.Colors.GREY_600
-            ),
-            ft.Text("Buscador del Boletín Judicial CDMX", size=22, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_900),
-        ], spacing=2),
-        btn_salir
-    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.START)
+    fila_encabezado = ft.Stack([
+        ft.Container(
+            content=ft.Column([
+                ft.Text(
+                    "Desarrollado por Enrique Montoya Zeferino",
+                    size=11,
+                    italic=True,
+                    color=ft.Colors.GREY_600,
+                    text_align=ft.TextAlign.CENTER
+                ),
+                ft.Text(
+                    "Buscador del Boletín Judicial CDMX",
+                    size=22,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.BLUE_900,
+                    text_align=ft.TextAlign.CENTER
+                ),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2),
+            alignment=ft.Alignment.CENTER,
+            width=float("inf"),
+        ),
+        ft.Container(
+            content=btn_salir,
+            alignment=ft.Alignment.TOP_RIGHT,
+        )
+    ])
 
     fila_filtros = ft.Container(
         content=ft.Row([
@@ -1035,6 +1049,7 @@ def main(page: ft.Page):
     panel_captura = ft.Container(
         content=ft.Column([
             fila_encabezado,
+            ft.Divider(height=12, color=ft.Colors.BLUE_GREY_300),
             ft.Row([
                 txt_expediente,
                 txt_nombre,
@@ -1047,7 +1062,7 @@ def main(page: ft.Page):
             ft.Row([btn_buscar, btn_exportar_pdf, btn_descargar_reporte, btn_limpiar], alignment=ft.MainAxisAlignment.CENTER, spacing=15, wrap=True),
             ft.Column([
                 lbl_estado,
-                pb_progreso,
+                pb_progreso,    
                 banner_notificacion
             ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=5)
         ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8),
@@ -1056,7 +1071,6 @@ def main(page: ft.Page):
         border_radius=12,
         margin=ft.margin.Margin(0, 0, 0, 10)
     )
-
     page.add(
         panel_captura,
         resultados_container,
